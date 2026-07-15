@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: thumbforge
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --workers 2 --timeout 120 --bind 0.0.0.0:$PORT
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SITE_PASSWORD
+        sync: false
+      - key: DAILY_IMAGE_CAP
+        value: "50"
+      - key: SECRET_KEY
+        generateValue: true
