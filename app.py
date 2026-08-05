@@ -17,7 +17,7 @@ Environment variables (set these in the Render dashboard, never in code):
   SECRET_KEY       any random string for session cookies  [optional but recommended]
 """
 
-import io, os, base64, time, secrets, threading
+import io, os, base64, time, secrets, threading, random
 from datetime import date
 from functools import wraps
 from flask import (Flask, request, jsonify, send_file, Response,
@@ -27,10 +27,14 @@ from PIL import Image
 import gemini_client as gc
 import prompt_builder as pb
 import store
+import heavy_prompt as hpb
+import heavy_store
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 REF_DIR = os.path.join(BASE, "references")
 os.makedirs(REF_DIR, exist_ok=True)
+HEAVY_DIR = os.path.join(BASE, "references_heavy")
+os.makedirs(HEAVY_DIR, exist_ok=True)
 
 # Initialize the persistent library/registry (Postgres in prod, SQLite locally).
 try:
@@ -39,6 +43,16 @@ try:
 except Exception as _e:
     print("WARNING: store init failed, library disabled:", _e)
     _STORE_OK = False
+
+# Heavy-section style refs live in the DB too (folder is ephemeral on Render);
+# restore them to disk at boot. A failure here must never break the main app.
+try:
+    heavy_store.init()
+    heavy_store.restore_to_dir(HEAVY_DIR)
+    _HEAVY_OK = True
+except Exception as _e:
+    print("WARNING: heavy store init failed, heavy refs won't persist:", _e)
+    _HEAVY_OK = False
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(16)
@@ -308,6 +322,152 @@ def registry():
     return jsonify({"concepts": store.top_concepts(25)})
 
 
+# --------------------------------------------------------------------------
+# HEAVY CONTENT section — a fully separate pipeline (own refs, own prompts).
+# Nothing here touches the classic/horror flow above.
+# --------------------------------------------------------------------------
+
+@app.route("/references_heavy/<path:name>")
+def serve_heavy_ref(name):
+    p = os.path.join(HEAVY_DIR, os.path.basename(name))
+    if not os.path.exists(p) and _HEAVY_OK:
+        data = heavy_store.get_ref(os.path.basename(name))
+        if data:
+            with open(p, "wb") as f:
+                f.write(data)
+    return send_from_directory(HEAVY_DIR, os.path.basename(name))
+
+
+@app.route("/api/heavy/references")
+@require_login
+def heavy_list_refs():
+    items = [f for f in sorted(os.listdir(HEAVY_DIR))
+             if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
+    return jsonify({"references": items})
+
+
+@app.route("/api/heavy/references/upload", methods=["POST"])
+@require_login
+def heavy_upload_refs():
+    saved = []
+    for f in request.files.getlist("files"):
+        if f.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+            safe = os.path.basename(f.filename)
+            data = f.read()
+            with open(os.path.join(HEAVY_DIR, safe), "wb") as out:
+                out.write(data)
+            if _HEAVY_OK:
+                try:
+                    heavy_store.save_ref(safe, data)
+                except Exception as e:
+                    print("heavy ref persist failed:", e)
+            saved.append(safe)
+    return jsonify({"saved": saved})
+
+
+@app.route("/api/heavy/references/delete", methods=["POST"])
+@require_login
+def heavy_delete_ref():
+    name = os.path.basename(request.get_json(force=True).get("name", ""))
+    p = os.path.join(HEAVY_DIR, name)
+    if os.path.exists(p):
+        os.remove(p)
+    if _HEAVY_OK:
+        try:
+            heavy_store.delete_ref(name)
+        except Exception as e:
+            print("heavy ref delete failed:", e)
+    return jsonify({"deleted": True})
+
+
+@app.route("/api/heavy/presets")
+def heavy_presets():
+    return jsonify({"layouts": [{"key": k, "label": hpb.LAYOUT_LABELS.get(k, k)}
+                                for k in hpb.LAYOUTS]})
+
+
+@app.route("/api/heavy/generate", methods=["POST"])
+@require_login
+def heavy_generate():
+    if not GEMINI_KEY:
+        return jsonify({"error": "Server has no Gemini key configured."}), 500
+
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "?").split(",")[0].strip()
+    if not _rate_ok(ip):
+        return jsonify({"error": "Slow down — too many generations in a short time. "
+                                 "Try again in a minute."}), 429
+    if _cap_remaining() <= 0:
+        return jsonify({"error": f"Daily limit of {DAILY_CAP} images reached. "
+                                 "Resets tomorrow."}), 429
+
+    body = request.get_json(force=True)
+    subject = (body.get("subject") or "").strip()
+    if not subject:
+        return jsonify({"error": "Describe the scene first."}), 400
+    layout = body.get("layout", "hero")
+
+    # Character refs come from the classic shared pool (max 3).
+    char_paths = [os.path.join(REF_DIR, os.path.basename(r))
+                  for r in body.get("char_refs", [])]
+    char_paths = [p for p in char_paths if os.path.exists(p)][:3]
+
+    # Style refs come from the heavy pool. If the user picked none and auto
+    # mode is on, sample 3 so every generation is anchored to the channel look.
+    style_names = [os.path.basename(r) for r in body.get("style_refs", [])]
+    style_paths = [os.path.join(HEAVY_DIR, n) for n in style_names]
+    style_paths = [p for p in style_paths if os.path.exists(p)][:4]
+    if not style_paths and body.get("auto_style", True):
+        pool = [f for f in os.listdir(HEAVY_DIR)
+                if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
+        style_paths = [os.path.join(HEAVY_DIR, n)
+                       for n in random.sample(pool, min(3, len(pool)))]
+
+    # Keep the total attachment count sane for latency and cost.
+    while len(char_paths) + len(style_paths) > 6:
+        style_paths.pop()
+
+    prompt = hpb.build_prompt(
+        subject=subject, layout=layout,
+        caption=body.get("caption", "").strip(),
+        extra=body.get("extra", "").strip(),
+        n_char=len(char_paths), n_style=len(style_paths))
+
+    try:
+        img_bytes = gc.generate_image(
+            api_key=GEMINI_KEY, prompt=prompt,
+            image_paths=char_paths + style_paths,
+            model=body.get("model") or None,
+            aspect_ratio="16:9", image_size=body.get("size", "1K"),
+        )
+    except gc.GeminiError as e:
+        return jsonify({"error": str(e)}), 502
+
+    with _lock:
+        _roll_day()
+        _usage["count"] += 1
+        remaining = max(0, DAILY_CAP - _usage["count"])
+
+    im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    if im.size != (1280, 720):
+        im = _fit_720p(im)
+    buf = io.BytesIO(); im.save(buf, "PNG"); buf.seek(0)
+    png = buf.getvalue()
+
+    thumb_id = None
+    if _STORE_OK:
+        try:
+            thumb_id = store.save_thumbnail(
+                prompt, subject, "heavy:" + layout,
+                "", body.get("caption", ""), png)
+            store.register_concepts(subject + " " + body.get("caption", ""))
+        except Exception as e:
+            print("library save failed:", e)
+
+    b64 = base64.b64encode(png).decode()
+    return jsonify({"image": f"data:image/png;base64,{b64}",
+                    "cap_remaining": remaining, "id": thumb_id})
+
+
 @app.route("/api/presets")
 def presets():
     """Expose the available moods/shots so the UI stays in sync with the builder."""
@@ -329,7 +489,8 @@ def presets():
 
 @app.route("/")
 def index():
-    return Response(open(os.path.join(BASE, "ui.html")).read(), mimetype="text/html")
+    return Response(open(os.path.join(BASE, "ui.html"), encoding="utf-8").read(),
+                    mimetype="text/html")
 
 
 @app.route("/healthz")
