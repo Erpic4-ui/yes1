@@ -17,12 +17,12 @@ Environment variables (set these in the Render dashboard, never in code):
   SECRET_KEY       any random string for session cookies  [optional but recommended]
 """
 
-import io, os, base64, time, secrets, threading, random
+import io, os, base64, time, secrets, threading, random, math
 from datetime import date
 from functools import wraps
 from flask import (Flask, request, jsonify, send_file, Response,
-                   send_from_directory, session)
-from PIL import Image
+                   send_from_directory, session, redirect)
+from PIL import Image, ImageDraw
 
 import gemini_client as gc
 import prompt_builder as pb
@@ -489,8 +489,66 @@ def presets():
 
 @app.route("/")
 def index():
+    # Phones get the mobile app; ?desktop=1 forces the full studio anywhere.
+    ua = request.headers.get("User-Agent", "")
+    if "Mobi" in ua and request.args.get("desktop") != "1":
+        return redirect("/m")
     return Response(open(os.path.join(BASE, "ui.html"), encoding="utf-8").read(),
                     mimetype="text/html")
+
+
+# --------------------------------------------------------------------------
+# Mobile app (PWA) — a phone-first UI over the exact same API. Nothing in the
+# generation pipeline changes; these routes only serve static shell files.
+# --------------------------------------------------------------------------
+
+@app.route("/m")
+def mobile():
+    return Response(open(os.path.join(BASE, "mobile.html"), encoding="utf-8").read(),
+                    mimetype="text/html")
+
+
+@app.route("/manifest.webmanifest")
+def manifest():
+    return send_file(os.path.join(BASE, "manifest.webmanifest"),
+                     mimetype="application/manifest+json")
+
+
+@app.route("/sw.js")
+def service_worker():
+    return send_file(os.path.join(BASE, "sw.js"), mimetype="text/javascript")
+
+
+_ICON_CACHE = {}
+
+@app.route("/app-icon-<int:size>.png")
+def app_icon(size):
+    """Brand icon drawn with Pillow at request time (no binary files in git).
+    Full-bleed lime gradient + the dark 4-point spark from the site logo —
+    full-bleed so Android maskable icons and iOS rounding both look right."""
+    size = max(48, min(size, 1024))
+    png = _ICON_CACHE.get(size)
+    if png is None:
+        top, bot = (181, 240, 77), (111, 191, 23)
+        col = Image.new("RGB", (1, size))
+        for y in range(size):
+            t = y / max(1, size - 1)
+            col.putpixel((0, y), tuple(round(a + (b - a) * t) for a, b in zip(top, bot)))
+        im = col.resize((size, size))
+        d = ImageDraw.Draw(im)
+        c, R = size / 2, size * 0.30
+        r = R * 0.31
+        pts = []
+        for k in range(8):
+            rad = R if k % 2 == 0 else r
+            th = k * math.pi / 4
+            pts.append((c + rad * math.sin(th), c - rad * math.cos(th)))
+        d.polygon(pts, fill=(12, 18, 1))
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        png = buf.getvalue()
+        _ICON_CACHE[size] = png
+    return Response(png, mimetype="image/png")
 
 
 @app.route("/healthz")
