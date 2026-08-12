@@ -87,6 +87,8 @@
   button.primary:disabled{opacity:.5;cursor:not-allowed;filter:none}
   button.primary.heavybtn{background:linear-gradient(180deg,#fcd34d,#f0ab1c);color:var(--amber-ink);
     box-shadow:0 6px 18px rgba(251,191,36,.22)}
+  button.primary.mcbtn{background:linear-gradient(180deg,#e04a3a,#a01c12);color:#fff;
+    box-shadow:0 6px 18px rgba(176,40,31,.28)}
 
   /* ---------- uploads & refs ---------- */
   .drop{border:1.5px dashed var(--edge2);border-radius:10px;padding:14px;text-align:center;
@@ -137,6 +139,7 @@
   .tab:hover{color:var(--ink)}
   .tab.on{background:var(--surface2);color:var(--ink);box-shadow:0 1px 6px rgba(0,0,0,.35)}
   .tab.heavy.on{background:var(--amber);color:var(--amber-ink)}
+  .tab.mc.on{background:#b0281f;color:#fff}
 
   /* ---------- login gate ---------- */
   #gate{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;z-index:100;
@@ -178,7 +181,8 @@
   <div class="col left">
     <div class="tabs" style="margin-bottom:16px;display:flex">
       <div class="tab on" id="modeClassic" style="flex:1;text-align:center">Classic</div>
-      <div class="tab heavy" id="modeHeavy" style="flex:1;text-align:center">Heavy Content</div>
+      <div class="tab heavy" id="modeHeavy" style="flex:1;text-align:center">Heavy</div>
+      <div class="tab mc" id="modeMc" style="flex:1;text-align:center">MC Horror</div>
     </div>
 
     <div id="classicPanel">
@@ -246,6 +250,41 @@
     <div style="margin-top:18px"><button class="primary heavybtn" id="hvGen">Generate heavy thumbnail</button></div>
     <div class="err" id="hvErr"></div>
     </div><!-- /heavyPanel -->
+
+    <div id="mcPanel" style="display:none">
+    <h2>What's in the thumbnail</h2>
+    <label class="f">Describe the scene</label>
+    <textarea id="mcSubject" placeholder="e.g. a tall pale creature with hollow eyes standing at the end of a dark oak hallway, a player holding a torch"></textarea>
+    <label class="f">Layout</label><div class="chips" id="mcLayouts"></div>
+    <label class="f">Caption text (optional)</label>
+    <input type="text" id="mcCaption" placeholder="e.g. THEY ARE 3 BLOCKS AWAY or can you see me?">
+    <label class="f">Extra art direction (optional)</label>
+    <input type="text" id="mcExtra" placeholder="e.g. glowing red eyes, thick fog, blood, night">
+    <div class="chips" style="margin-top:12px"><div class="chip on" id="mcHud">Minecraft HUD</div></div>
+    <div class="hint" style="margin-top:6px">Burns in the in-game hotbar + hearts + hunger like a real Minecraft screenshot.</div>
+
+    <h2>Your skin <span class="sub">— optional</span></h2>
+    <div class="hint">Tap a shot from the shared pool to feature your exact Minecraft skin (max 2).</div>
+    <div class="refs" id="mcCharRefs"></div>
+
+    <h2>Style examples <span class="sub">— the look it copies</span></h2>
+    <div class="chips" style="margin-bottom:8px"><div class="chip on" id="mcAuto">Auto-pick 3</div></div>
+    <div class="hint" style="margin-bottom:10px">Leave Auto on and every run anchors to 3 random Minecraft-horror thumbnails, or tap specific ones (max 4).</div>
+    <div class="drop" id="mcDrop">Drop more Minecraft-horror thumbnails here to teach the style</div>
+    <div class="refs" id="mcStyleRefs" style="grid-template-columns:repeat(3,1fr)"></div>
+
+    <h2>Output</h2>
+    <div class="row">
+      <div><label class="f" style="margin-top:0">Model</label>
+        <select id="mcModel"><option value="">Auto (best)</option>
+          <option value="gemini-3.1-flash-image">Nano Banana 2</option>
+          <option value="gemini-2.5-flash-image">Nano Banana</option></select></div>
+      <div><label class="f" style="margin-top:0">Resolution</label>
+        <select id="mcSize"><option value="1K" selected>1K (fast)</option><option value="2K">2K</option><option value="4K">4K</option></select></div>
+    </div>
+    <div style="margin-top:18px"><button class="primary mcbtn" id="mcGen">Generate horror thumbnail</button></div>
+    <div class="err" id="mcErr"></div>
+    </div><!-- /mcPanel -->
   </div>
 
   <div class="col right">
@@ -413,14 +452,18 @@ $('#tabLib').onclick=()=>switchTab('lib');
 let hv={layout:'hero',layouts:[],styleRefs:[],selStyle:new Set(),selChar:new Set(),auto:true,loaded:false};
 
 function switchMode(which){
-  const cls=which==='classic';
-  $('#modeClassic').classList.toggle('on',cls);$('#modeHeavy').classList.toggle('on',!cls);
-  $('#classicPanel').style.display=cls?'block':'none';
-  $('#heavyPanel').style.display=cls?'none':'block';
-  if(!cls){if(!hv.loaded)hvInit();else hvRenderCharRefs();}
+  $('#modeClassic').classList.toggle('on',which==='classic');
+  $('#modeHeavy').classList.toggle('on',which==='heavy');
+  $('#modeMc').classList.toggle('on',which==='mc');
+  $('#classicPanel').style.display=which==='classic'?'block':'none';
+  $('#heavyPanel').style.display=which==='heavy'?'block':'none';
+  $('#mcPanel').style.display=which==='mc'?'block':'none';
+  if(which==='heavy'){if(!hv.loaded)hvInit();else hvRenderCharRefs();}
+  if(which==='mc'){if(!mc.loaded)mcInit();else mcRenderCharRefs();}
 }
 $('#modeClassic').onclick=()=>switchMode('classic');
 $('#modeHeavy').onclick=()=>switchMode('heavy');
+$('#modeMc').onclick=()=>switchMode('mc');
 
 async function hvInit(){
   hv.loaded=true;
@@ -487,6 +530,76 @@ async function hvGenerate(){
   $('#hvGen').disabled=false;
 }
 $('#hvGen').onclick=hvGenerate;
+
+// ---------------- MINECRAFT HORROR section (separate pipeline) ----------------
+let mc={layout:'entity_reveal',layouts:[],styleRefs:[],selStyle:new Set(),selChar:new Set(),auto:true,hud:true,loaded:false};
+
+async function mcInit(){
+  mc.loaded=true;
+  const pr=await (await fetch('/api/mc/presets')).json();
+  mc.layouts=pr.layouts;
+  mcChips();mcLoadStyleRefs();mcRenderCharRefs();
+}
+function mcChips(){const el=$('#mcLayouts');el.innerHTML='';mc.layouts.forEach(o=>{
+  const c=document.createElement('div');c.className='chip'+(mc.layout===o.key?' on':'');
+  c.textContent=o.label;c.onclick=()=>{mc.layout=o.key;mcChips();};el.appendChild(c);});}
+
+async function mcLoadStyleRefs(){const d=await (await fetch('/api/mc/references')).json();mc.styleRefs=d.references||[];mcRenderStyleRefs();}
+function mcRenderStyleRefs(){const box=$('#mcStyleRefs');box.innerHTML='';
+  if(!mc.styleRefs.length){box.innerHTML='<div class="hint">No style examples yet — drop Minecraft-horror thumbnails above.</div>';return;}
+  mc.styleRefs.forEach(name=>{
+    const d=document.createElement('div');d.className='ref wide'+(mc.selStyle.has(name)?' on':'');
+    d.innerHTML=`<img src="/references_mc/${encodeURIComponent(name)}" loading="lazy"><div class="tick">✓</div><div class="x">✕</div>`;
+    d.querySelector('img').onclick=()=>{
+      if(mc.selStyle.has(name))mc.selStyle.delete(name);
+      else if(mc.selStyle.size<4)mc.selStyle.add(name);
+      mc.auto=mc.selStyle.size===0;mcAutoChip();mcRenderStyleRefs();};
+    d.querySelector('.x').onclick=async(e)=>{e.stopPropagation();
+      await fetch('/api/mc/references/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name})});
+      mc.selStyle.delete(name);mcLoadStyleRefs();};
+    box.appendChild(d);});}
+
+function mcRenderCharRefs(){const box=$('#mcCharRefs');box.innerHTML='';
+  if(!state.refs.length){box.innerHTML='<div class="hint">No skins in the shared pool yet — add them in Classic.</div>';return;}
+  state.refs.forEach(name=>{
+    const d=document.createElement('div');d.className='ref'+(mc.selChar.has(name)?' on':'');
+    d.innerHTML=`<img src="/references/${encodeURIComponent(name)}" loading="lazy"><div class="tick">✓</div>`;
+    d.querySelector('img').onclick=()=>{
+      if(mc.selChar.has(name))mc.selChar.delete(name);
+      else if(mc.selChar.size<2)mc.selChar.add(name);
+      mcRenderCharRefs();};
+    box.appendChild(d);});}
+
+function mcAutoChip(){$('#mcAuto').classList.toggle('on',mc.auto);}
+$('#mcAuto').onclick=()=>{mc.auto=!mc.auto;if(mc.auto){mc.selStyle.clear();mcRenderStyleRefs();}mcAutoChip();};
+$('#mcHud').onclick=()=>{mc.hud=!mc.hud;$('#mcHud').classList.toggle('on',mc.hud);};
+
+(function wireMcDrop(){const drop=$('#mcDrop');const inp=document.createElement('input');
+  inp.type='file';inp.multiple=true;inp.accept='image/*';inp.style.display='none';document.body.appendChild(inp);
+  drop.onclick=()=>inp.click();inp.onchange=()=>up(inp.files);
+  drop.ondragover=e=>{e.preventDefault();drop.classList.add('hot');};drop.ondragleave=()=>drop.classList.remove('hot');
+  drop.ondrop=e=>{e.preventDefault();drop.classList.remove('hot');up(e.dataTransfer.files);};
+  async function up(files){const fd=new FormData();[...files].forEach(f=>fd.append('files',f));
+    await fetch('/api/mc/references/upload',{method:'POST',body:fd});mcLoadStyleRefs();}})();
+
+async function mcGenerate(){
+  $('#mcErr').textContent='';
+  const subject=$('#mcSubject').value.trim();
+  if(!subject){$('#mcErr').textContent='Describe the scene first.';return;}
+  const stage=$('#stage');stage.innerHTML='<div class="spinner"></div>';
+  hideResultTools();$('#mcGen').disabled=true;
+  const body={subject,layout:mc.layout,caption:$('#mcCaption').value.trim(),
+    extra:$('#mcExtra').value.trim(),hud:mc.hud,style_refs:[...mc.selStyle],char_refs:[...mc.selChar],
+    auto_style:mc.auto,model:$('#mcModel').value,size:$('#mcSize').value};
+  try{
+    const r=await fetch('/api/mc/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const d=await r.json();
+    if(!r.ok)throw new Error(d.error||'Generation failed');
+    showResult(d);loadConcepts();
+  }catch(e){stage.innerHTML='<div class="ph">Generation failed.</div>';$('#mcErr').textContent=e.message;}
+  $('#mcGen').disabled=false;
+}
+$('#mcGen').onclick=mcGenerate;
 
 checkStatus();
 </script>
