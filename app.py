@@ -29,12 +29,16 @@ import prompt_builder as pb
 import store
 import heavy_prompt as hpb
 import heavy_store
+import mc_horror_prompt as mch
+import mc_horror_store
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 REF_DIR = os.path.join(BASE, "references")
 os.makedirs(REF_DIR, exist_ok=True)
 HEAVY_DIR = os.path.join(BASE, "references_heavy")
 os.makedirs(HEAVY_DIR, exist_ok=True)
+MC_DIR = os.path.join(BASE, "references_mc")
+os.makedirs(MC_DIR, exist_ok=True)
 
 # Initialize the persistent library/registry (Postgres in prod, SQLite locally).
 try:
@@ -53,6 +57,15 @@ try:
 except Exception as _e:
     print("WARNING: heavy store init failed, heavy refs won't persist:", _e)
     _HEAVY_OK = False
+
+# Minecraft-horror style refs: same DB-backed, restore-at-boot pattern as heavy.
+try:
+    mc_horror_store.init()
+    mc_horror_store.restore_to_dir(MC_DIR)
+    _MC_OK = True
+except Exception as _e:
+    print("WARNING: mc store init failed, mc refs won't persist:", _e)
+    _MC_OK = False
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(16)
@@ -458,6 +471,151 @@ def heavy_generate():
         try:
             thumb_id = store.save_thumbnail(
                 prompt, subject, "heavy:" + layout,
+                "", body.get("caption", ""), png)
+            store.register_concepts(subject + " " + body.get("caption", ""))
+        except Exception as e:
+            print("library save failed:", e)
+
+    b64 = base64.b64encode(png).decode()
+    return jsonify({"image": f"data:image/png;base64,{b64}",
+                    "cap_remaining": remaining, "id": thumb_id})
+
+
+# --------------------------------------------------------------------------
+# MINECRAFT HORROR section — another fully separate pipeline (own refs, own
+# prompts). Nothing here touches the classic or heavy flows above.
+# --------------------------------------------------------------------------
+
+@app.route("/references_mc/<path:name>")
+def serve_mc_ref(name):
+    p = os.path.join(MC_DIR, os.path.basename(name))
+    if not os.path.exists(p) and _MC_OK:
+        data = mc_horror_store.get_ref(os.path.basename(name))
+        if data:
+            with open(p, "wb") as f:
+                f.write(data)
+    return send_from_directory(MC_DIR, os.path.basename(name))
+
+
+@app.route("/api/mc/references")
+@require_login
+def mc_list_refs():
+    items = [f for f in sorted(os.listdir(MC_DIR))
+             if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
+    return jsonify({"references": items})
+
+
+@app.route("/api/mc/references/upload", methods=["POST"])
+@require_login
+def mc_upload_refs():
+    saved = []
+    for f in request.files.getlist("files"):
+        if f.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+            safe = os.path.basename(f.filename)
+            data = f.read()
+            with open(os.path.join(MC_DIR, safe), "wb") as out:
+                out.write(data)
+            if _MC_OK:
+                try:
+                    mc_horror_store.save_ref(safe, data)
+                except Exception as e:
+                    print("mc ref persist failed:", e)
+            saved.append(safe)
+    return jsonify({"saved": saved})
+
+
+@app.route("/api/mc/references/delete", methods=["POST"])
+@require_login
+def mc_delete_ref():
+    name = os.path.basename(request.get_json(force=True).get("name", ""))
+    p = os.path.join(MC_DIR, name)
+    if os.path.exists(p):
+        os.remove(p)
+    if _MC_OK:
+        try:
+            mc_horror_store.delete_ref(name)
+        except Exception as e:
+            print("mc ref delete failed:", e)
+    return jsonify({"deleted": True})
+
+
+@app.route("/api/mc/presets")
+def mc_presets():
+    return jsonify({"layouts": [{"key": k, "label": mch.LAYOUT_LABELS.get(k, k)}
+                                for k in mch.LAYOUTS]})
+
+
+@app.route("/api/mc/generate", methods=["POST"])
+@require_login
+def mc_generate():
+    if not GEMINI_KEY:
+        return jsonify({"error": "Server has no Gemini key configured."}), 500
+
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "?").split(",")[0].strip()
+    if not _rate_ok(ip):
+        return jsonify({"error": "Slow down — too many generations in a short time. "
+                                 "Try again in a minute."}), 429
+    if _cap_remaining() <= 0:
+        return jsonify({"error": f"Daily limit of {DAILY_CAP} images reached. "
+                                 "Resets tomorrow."}), 429
+
+    body = request.get_json(force=True)
+    subject = (body.get("subject") or "").strip()
+    if not subject:
+        return jsonify({"error": "Describe the scene first."}), 400
+    layout = body.get("layout", "entity_reveal")
+
+    # Optional character/skin refs from the classic shared pool (max 2).
+    char_paths = [os.path.join(REF_DIR, os.path.basename(r))
+                  for r in body.get("char_refs", [])]
+    char_paths = [p for p in char_paths if os.path.exists(p)][:2]
+
+    # Style refs come from the mc pool; auto-sample 3 when none are picked.
+    style_names = [os.path.basename(r) for r in body.get("style_refs", [])]
+    style_paths = [os.path.join(MC_DIR, n) for n in style_names]
+    style_paths = [p for p in style_paths if os.path.exists(p)][:4]
+    if not style_paths and body.get("auto_style", True):
+        pool = [f for f in os.listdir(MC_DIR)
+                if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
+        style_paths = [os.path.join(MC_DIR, n)
+                       for n in random.sample(pool, min(3, len(pool)))]
+
+    while len(char_paths) + len(style_paths) > 6:
+        style_paths.pop()
+
+    prompt = mch.build_prompt(
+        subject=subject, layout=layout,
+        caption=body.get("caption", "").strip(),
+        extra=body.get("extra", "").strip(),
+        hud=bool(body.get("hud", True)),
+        n_char=len(char_paths), n_style=len(style_paths))
+
+    try:
+        img_bytes = gc.generate_image(
+            api_key=GEMINI_KEY, prompt=prompt,
+            image_paths=char_paths + style_paths,
+            model=body.get("model") or None,
+            aspect_ratio="16:9", image_size=body.get("size", "1K"),
+        )
+    except gc.GeminiError as e:
+        return jsonify({"error": str(e)}), 502
+
+    with _lock:
+        _roll_day()
+        _usage["count"] += 1
+        remaining = max(0, DAILY_CAP - _usage["count"])
+
+    im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    if im.size != (1280, 720):
+        im = _fit_720p(im)
+    buf = io.BytesIO(); im.save(buf, "PNG"); buf.seek(0)
+    png = buf.getvalue()
+
+    thumb_id = None
+    if _STORE_OK:
+        try:
+            thumb_id = store.save_thumbnail(
+                prompt, subject, "mc:" + layout,
                 "", body.get("caption", ""), png)
             store.register_concepts(subject + " " + body.get("caption", ""))
         except Exception as e:
